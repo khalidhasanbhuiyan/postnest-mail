@@ -6,6 +6,9 @@ routes = [
   { pattern = "postnest.cc.cd", custom_domain = true },
   { pattern = "inboxnest.cc.cd", custom_domain = true },
   { pattern = "postinbox.cc.cd", custom_domain = true },
+  { pattern = "postnest.kz.ci", custom_domain = true },
+  { pattern = "inboxnest.pvf.cc", custom_domain = true },
+  { pattern = "postinbox.xyz.ci", custom_domain = true },
 ]
 
 # Daily cleanup: deletes mail older than 7 days (scheduled handler).
@@ -15,4 +18,7 @@ crons = ["17 3 * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "postnest-mail"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "3e4e5ab2-8646-4b81-bd2c-9eeacfbd273d"
+
+[vars]
+GOOGLE_CLIENT_ID = "368986726241-3kdrmu5tlbr1rp3tn932g0pok2g17f0r.apps.googleusercontent.com"
