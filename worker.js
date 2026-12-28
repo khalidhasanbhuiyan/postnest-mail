@@ -4,7 +4,7 @@
 // account (lifetime addresses); guest mail auto-deletes after 7 days.
 // © 2026 Khalid Hasan. All rights reserved.
 
-const DOMAINS = ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd"];
+const DOMAINS = ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd", "postnest.kz.ci", "inboxnest.pvf.cc", "postinbox.xyz.ci"];
 const DOMAIN = DOMAINS[0]; // primary domain (site + Google OAuth live here)
 const MAX_RAW_BYTES = 2 * 1024 * 1024; // stop reading huge mail beyond this
 const MAX_BODY_CHARS = 512 * 1024; // stored body cap (text and html each)
@@ -166,7 +166,14 @@ function collectParts(headers, body, out, depth) {
   }
 
   const disposition = (headers["content-disposition"] || "").toLowerCase();
-  if (disposition.startsWith("attachment")) return; // attachments are not stored
+  if (disposition.startsWith("attachment")) {
+    // Attachment files are not stored; keep the filename so users know one came.
+    const m = /filename\*?=(?:"([^"]+)"|([^;]+))/i.exec(headers["content-disposition"] || "") ||
+      /name\*?=(?:"([^"]+)"|([^;]+))/i.exec(headers["content-type"] || "");
+    const name = m ? decodeEncodedWords((m[1] || m[2] || "").trim()) : "attachment";
+    if (name && out.attachments.length < 20) out.attachments.push(name.slice(0, 200));
+    return;
+  }
 
   if (ct.type === "text/plain" || ct.type === "text/html") {
     const text = decodePartBody(body, headers["content-transfer-encoding"], ct.charset);
@@ -178,17 +185,18 @@ function collectParts(headers, body, out, depth) {
 // Parse a raw RFC 822 message (as a latin1-preserving string).
 // Never throws: returns whatever could be extracted.
 export function parseEmail(raw) {
-  const result = { from: "", subject: "", date: "", text: "", html: "" };
+  const result = { from: "", subject: "", date: "", text: "", html: "", attachments: [] };
   try {
     const { headerText, body } = splitHeadersBody(String(raw || ""));
     const headers = parseHeaders(headerText);
     result.from = decodeEncodedWords(headers["from"] || "").trim();
     result.subject = decodeEncodedWords(headers["subject"] || "").trim();
     result.date = (headers["date"] || "").trim();
-    const out = { text: "", html: "" };
+    const out = { text: "", html: "", attachments: [] };
     collectParts(headers, body, out, 0);
     result.text = out.text || "";
     result.html = out.html || "";
+    result.attachments = out.attachments || [];
     // Plain-text fallback: strip tags from HTML if no text part exists.
     if (!result.text && result.html) {
       result.text = result.html
@@ -215,7 +223,12 @@ export function parseEmail(raw) {
 // D1
 // ---------------------------------------------------------------------------
 
-async function ensureTables(env) {
+let tablesReady = null;
+function ensureTables(env) {
+  if (!tablesReady) tablesReady = ensureTablesOnce(env).catch((e) => { tablesReady = null; throw e; });
+  return tablesReady;
+}
+async function ensureTablesOnce(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS mails (" +
       "id TEXT PRIMARY KEY, " +
@@ -227,9 +240,9 @@ async function ensureTables(env) {
       "created_at INTEGER NOT NULL)",
   ).run();
   // Gzip-compressed bodies (BLOB) — added after launch, so ALTER old DBs.
-  for (const col of ["body_text_gz", "body_html_gz"]) {
+  for (const col of ["body_text_gz", "body_html_gz", "attachments", "otp", "verify_url"]) {
     try {
-      await env.DB.prepare("ALTER TABLE mails ADD COLUMN " + col + " BLOB").run();
+      await env.DB.prepare("ALTER TABLE mails ADD COLUMN " + col + (col === "body_text_gz" || col === "body_html_gz" ? " BLOB" : " TEXT DEFAULT ''")).run();
     } catch { /* column already exists */ }
   }
   await env.DB.prepare(
@@ -245,6 +258,10 @@ async function ensureTables(env) {
     "CREATE TABLE IF NOT EXISTS users (" +
       "id TEXT PRIMARY KEY, google_sub TEXT UNIQUE, email TEXT, name TEXT, " +
       "created_at INTEGER)",
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS rate_limits (" +
+      "bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start INTEGER NOT NULL)",
   ).run();
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS sessions (" +
@@ -284,8 +301,21 @@ function randomFromAlphabet(alphabet, len) {
 }
 
 function generateSecretCode() {
-  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O/1/I/L
-  return "PN-" + randomFromAlphabet(alphabet, 4) + "-" + randomFromAlphabet(alphabet, 4);
+  // Mixed upper + lower + digits, e.g. PN-aB3x-K9mZ
+  const upper = "ABCDEFGHJKMNPQRSTUVWXYZ";
+  const lower = "abcdefghjkmnpqrstuvwxyz";
+  const digits = "23456789";
+  const all = upper + lower + digits;
+  const group = () => {
+    const chars = [randomFromAlphabet(upper, 1), randomFromAlphabet(lower, 1),
+      randomFromAlphabet(digits, 1), randomFromAlphabet(all, 1)];
+    for (let i = chars.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join("");
+  };
+  return "PN-" + group() + "-" + group() + "-" + group();
 }
 
 function generateRandomLocal(gender) {
@@ -331,7 +361,7 @@ async function authorizeAddress(env, request, address) {
   if (!row) return { ok: false, status: 403, error: "unclaimed" };
   const user = await getSessionUser(env, request);
   if (user && row.user_id && row.user_id === user.id) return { ok: true, row, user };
-  const code = String(request.headers.get("x-secret-code") || "").trim().toUpperCase();
+  const code = String(request.headers.get("x-secret-code") || "").trim();
   if (code && row.code_hash && (await sha256Hex(code)) === row.code_hash) {
     return { ok: true, row, user };
   }
@@ -351,6 +381,11 @@ async function handleEmail(message, env) {
   try {
     const address = String(message.to || "").trim().toLowerCase();
     if (!validAddress(address)) return;
+    await ensureTables(env);
+    const claimed = await env.DB.prepare(
+      "SELECT address FROM addresses WHERE address = ?",
+    ).bind(address).first();
+    if (!claimed) return; // unknown address: drop, never store
 
     // Read raw mail, capped. Decode as latin1 so bytes survive for MIME parsing.
     let raw = "";
@@ -366,14 +401,28 @@ async function handleEmail(message, env) {
     const sender = truncate(parsed.from || String(message.from || ""), 500);
     const subject = truncate(parsed.subject || "(no subject)", 500);
 
-    await ensureTables(env);
+    // Flood guard: at most 200 stored mails per address; drop beyond that.
+    const cnt = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM mails WHERE address = ?",
+    ).bind(address).first();
+    if (cnt && Number(cnt.n) >= 200) return;
     const textBody = truncate(parsed.text, MAX_BODY_CHARS);
     const htmlBody = truncate(parsed.html, MAX_BODY_CHARS);
+    const hay = subject + " " + textBody;
+    let otpMatch = null;
+    const kw = /(?:code|otp|verif\w*|pin|kode|kod)[^0-9]{0,40}?(\d{4,8})\b/i.exec(hay) ||
+      /\b(\d{4,8})\b[^a-z0-9]{0,20}?(?:code|otp|pin)/i.exec(hay);
+    if (kw && !/^(19|20)\d\d$/.test(kw[1])) otpMatch = kw;
+    const linkMatch = /https?:\/\/[^\s"'<>]+/gi;
+    let verifyUrl = "";
+    for (const u of (textBody.match(linkMatch) || [])) {
+      if (/verif|confirm|activate|reset|magic|login|auth/i.test(u)) { verifyUrl = u.slice(0, 1000); break; }
+    }
     const textGz = await gzipText(textBody);
     const htmlGz = await gzipText(htmlBody);
     await env.DB.prepare(
-      "INSERT INTO mails (id, address, sender, subject, body_text, body_html, created_at, body_text_gz, body_html_gz) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO mails (id, address, sender, subject, body_text, body_html, created_at, body_text_gz, body_html_gz, attachments, otp, verify_url) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
       .bind(
         crypto.randomUUID(),
@@ -385,6 +434,9 @@ async function handleEmail(message, env) {
         Date.now(),
         textGz,
         htmlGz,
+        truncate((parsed.attachments || []).join("\n"), 2000),
+        otpMatch ? otpMatch[1] : "",
+        verifyUrl,
       )
       .run();
     await env.DB.prepare(
@@ -412,6 +464,51 @@ function json(data, status = 200) {
   });
 }
 
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  "content-security-policy":
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+    "img-src 'self' data: https:; connect-src 'self'; frame-src 'self' blob: data:; " +
+    "object-src 'none'; base-uri 'none'; form-action 'self' https://accounts.google.com; " +
+    "frame-ancestors 'none'",
+};
+function withSecurity(response) {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, headers });
+}
+// Fixed-window rate limit per hashed IP. Returns true when over the limit.
+async function rateLimited(env, request, action, max, windowMs) {
+  try {
+    const ip = request.headers.get("cf-connecting-ip") ||
+      (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
+    const bucket = action + ":" + (await sha256Hex(ip)).slice(0, 32);
+    const now = Date.now();
+    const row = await env.DB.prepare(
+      "SELECT count, window_start FROM rate_limits WHERE bucket = ?",
+    ).bind(bucket).first();
+    if (!row || now - row.window_start >= windowMs) {
+      await env.DB.prepare(
+        "INSERT INTO rate_limits (bucket, count, window_start) VALUES (?, 1, ?) " +
+        "ON CONFLICT(bucket) DO UPDATE SET count = 1, window_start = excluded.window_start",
+      ).bind(bucket, now).run();
+      return false;
+    }
+    if (row.count >= max) return true;
+    await env.DB.prepare(
+      "UPDATE rate_limits SET count = count + 1 WHERE bucket = ?",
+    ).bind(bucket).run();
+    return false;
+  } catch { return false; } // never break the site because the limiter hiccuped
+}
+function tooMany() {
+  return json({ error: "rate_limited", message: "Too many requests — please wait a bit." }, 429);
+}
+
 function validAddress(address) {
   if (!address || address.length > 254) return false;
   const a = address.trim().toLowerCase();
@@ -434,7 +531,7 @@ function htmlPage(title, bodyHtml) {
     `h1{font-size:26px}h2{font-size:18px;margin-top:26px;color:#22d3ee}` +
     `a{color:#7dd3fc}footer{margin-top:36px;color:#94a3b8;font-size:13px}</style></head>` +
     `<body>${bodyHtml}<footer>© 2026 Khalid Hasan. All rights reserved. · ` +
-    `<a href="/">Home</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer></body></html>`,
+    `<a href="/">Home</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/abuse">Abuse</a></footer></body></html>`,
     { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
       "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" } },
   );
@@ -458,6 +555,12 @@ keep your code private.</p>
 <h2>Contact</h2>
 <p>Questions about privacy can be sent to the site operator via postnest.cc.cd.</p>`;
 
+const ABUSE_HTML = `<h1>Abuse</h1>
+<p>PostNest Mail is a receive-only temporary email service. It cannot send mail.
+Guest mail is deleted after 7 days.</p>
+<p>If an address on our domains is being used for abuse, or you are a site owner
+who wants our domains blocked on your service, contact the operator via
+postnest.cc.cd with the address and details. Abusive addresses are removed.</p>`;
 const TERMS_HTML = `<h1>Terms of Service</h1>
 <p>By using PostNest Mail you agree to these terms.</p>
 <h2>Service</h2>
@@ -476,6 +579,8 @@ You are responsible for keeping your secret codes private.</p>
 <p>The service is provided "as is" without warranties. © 2026 Khalid Hasan.</p>`;
 
 async function readJsonBody(request) {
+  const len = Number(request.headers.get("content-length") || 0);
+  if (len > 16384) return {};
   try { return await request.json(); } catch { return {}; }
 }
 
@@ -495,6 +600,9 @@ function limitReached() {
   }, 403);
 }
 
+const RESERVED_LOCALS = new Set(("admin administrator postmaster hostmaster webmaster abuse security support " +
+  "billing noreply no-reply root system ssladmin info contact help sales legal privacy terms " +
+  "postnest mail email inbox official team service account verify verification").split(" "));
 async function claimAddress(env, request) {
   const body = await readJsonBody(request);
   const gender = ["male", "female", "both"].includes(body.gender) ? body.gender : "both";
@@ -527,6 +635,7 @@ async function claimAddress(env, request) {
       domain = customDomain;
     }
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(local)) return json({ error: "invalid name" }, 400);
+    if (RESERVED_LOCALS.has(local)) return json({ error: "reserved name" }, 400);
     const address = local + "@" + domain;
     if (user) {
       const existing = await env.DB.prepare(
@@ -560,12 +669,25 @@ async function handleFetch(request, env) {
     return new Response(UI_HTML, {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
+        "cache-control": "public, max-age=30, stale-while-revalidate=300",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
       },
     });
   }
+  if (path === "/robots.txt") return new Response(
+    "User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: https://" + DOMAIN + "/sitemap.xml\n",
+    { headers: { "content-type": "text/plain; charset=utf-8" } });
+  if (path === "/sitemap.xml") return new Response(
+    '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    ["/", "/privacy", "/terms"].map((u) => "<url><loc>https://" + DOMAIN + u + "</loc></url>").join("") +
+    "</urlset>\n", { headers: { "content-type": "application/xml; charset=utf-8" } });
+  if (path === "/abuse") return htmlPage("Abuse", ABUSE_HTML);
+  if (path === "/manifest.webmanifest") return new Response(JSON.stringify({
+    name: "PostNest Mail", short_name: "PostNest", start_url: "/", display: "standalone",
+    background_color: "#0b1220", theme_color: "#0b1220",
+    icons: [{ src: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%AC%3C/text%3E%3C/svg%3E", sizes: "any", type: "image/svg+xml" }],
+  }), { headers: { "content-type": "application/manifest+json" } });
   if (path === "/privacy") return htmlPage("Privacy Policy", PRIVACY_HTML);
   if (path === "/terms") return htmlPage("Terms of Service", TERMS_HTML);
   if (path === "/api/health") return json({ ok: true, domain: DOMAIN, domains: DOMAINS });
@@ -698,13 +820,27 @@ async function handleFetch(request, env) {
 
   // --- Address claiming / restore ----------------------------------------
   if (path === "/api/address" && request.method === "POST") {
+    if (await rateLimited(env, request, "claim", 30, 3600000)) return tooMany();
     return claimAddress(env, request);
   }
 
+  if (path === "/api/address" && request.method === "DELETE") {
+    if (await rateLimited(env, request, "delete-address", 30, 3600000)) return tooMany();
+    const address = (url.searchParams.get("address") || "").trim().toLowerCase();
+    if (!validAddress(address)) return json({ error: "invalid address" }, 400);
+    const auth = await authorizeAddress(env, request, address);
+    if (!auth.ok) return json({ error: auth.error }, auth.status);
+    // Only the owning account (or secret-code holder) reaches here.
+    await env.DB.prepare("DELETE FROM mails WHERE address = ?").bind(address).run();
+    await env.DB.prepare("DELETE FROM addresses WHERE address = ?").bind(address).run();
+    return json({ ok: true, deleted: address });
+  }
+
   if (path === "/api/restore" && request.method === "POST") {
+    if (await rateLimited(env, request, "restore", 15, 3600000)) return tooMany();
     const body = await readJsonBody(request);
     const address = String(body.address || "").trim().toLowerCase();
-    const code = String(body.code || "").trim().toUpperCase();
+    const code = String(body.code || "").trim();
     if (!validAddress(address) || !code) return json({ ok: false, error: "invalid" }, 400);
     const row = await env.DB.prepare(
       "SELECT address, code_hash, user_id FROM addresses WHERE address = ?",
@@ -729,24 +865,51 @@ async function handleFetch(request, env) {
     return json({ ok: true, address, lifetime });
   }
 
+  if (path === "/api/counts" && request.method === "POST") {
+    if (await rateLimited(env, request, "counts", 120, 600000)) return tooMany();
+    const body = await readJsonBody(request);
+    const items = Array.isArray(body.items) ? body.items.slice(0, 30) : [];
+    const user = await getSessionUser(env, request);
+    const counts = {};
+    for (const item of items) {
+      const address = String(item.address || "").trim().toLowerCase();
+      if (!validAddress(address)) continue;
+      const row = await env.DB.prepare(
+        "SELECT code_hash, user_id FROM addresses WHERE address = ?",
+      ).bind(address).first();
+      if (!row) { counts[address] = 0; continue; }
+      const codeOk = row.code_hash &&
+        (await sha256Hex(String(item.code || "").trim())) === row.code_hash;
+      const ownerOk = user && row.user_id === user.id;
+      if (!codeOk && !ownerOk) continue;
+      const c = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM mails WHERE address = ?",
+      ).bind(address).first();
+      counts[address] = c ? c.n : 0;
+    }
+    return json({ counts });
+  }
+
   // --- Inbox (secret code or owning session required) ---------------------
   if (path === "/api/mails" && request.method === "GET") {
+    if (await rateLimited(env, request, "mails", 240, 600000)) return tooMany();
     const address = (url.searchParams.get("address") || "").trim().toLowerCase();
     if (!validAddress(address)) return json({ error: "invalid address" }, 400);
     const auth = await authorizeAddress(env, request, address);
     if (!auth.ok) return json({ error: auth.error }, auth.status);
     const { results } = await env.DB.prepare(
-      "SELECT id, sender, subject, created_at FROM mails " +
+      "SELECT id, sender, subject, created_at, otp, verify_url FROM mails " +
         "WHERE address = ? ORDER BY created_at DESC LIMIT 50",
     ).bind(address).all();
     return json({ address, lifetime: !!auth.row.user_id, mails: results || [] });
   }
 
   if (path === "/api/mail" && (request.method === "GET" || request.method === "DELETE")) {
+    if (await rateLimited(env, request, "mail", 240, 600000)) return tooMany();
     const id = url.searchParams.get("id") || "";
     if (!id || id.length > 64) return json({ error: "invalid id" }, 400);
     const row = await env.DB.prepare(
-      "SELECT id, address, sender, subject, body_text, body_html, body_text_gz, body_html_gz, created_at " +
+      "SELECT id, address, sender, subject, body_text, body_html, body_text_gz, body_html_gz, created_at, attachments, otp, verify_url " +
         "FROM mails WHERE id = ?",
     ).bind(id).first();
     if (!row) return json({ error: "not found" }, 404);
@@ -756,11 +919,18 @@ async function handleFetch(request, env) {
       await env.DB.prepare("DELETE FROM mails WHERE id = ?").bind(id).run();
       return json({ ok: true });
     }
+    const wantHtml = url.searchParams.get("html") === "1";
+    const htmlBody = wantHtml
+      ? (row.body_html_gz ? await gunzipBytes(row.body_html_gz) : row.body_html) : "";
+    const textBody = row.body_text_gz ? await gunzipBytes(row.body_text_gz) : row.body_text;
     return json({
       id: row.id, address: row.address, sender: row.sender, subject: row.subject,
-      body_text: row.body_text_gz ? await gunzipBytes(row.body_text_gz) : row.body_text,
-      body_html: row.body_html_gz ? await gunzipBytes(row.body_html_gz) : row.body_html,
+      body_text: textBody,
+      body_html: htmlBody,
       created_at: row.created_at,
+      attachments: row.attachments ? String(row.attachments).split("\n").filter(Boolean) : [],
+      otp: row.otp || "", verify_url: row.verify_url || "",
+      has_html: !!(row.body_html || row.body_html_gz),
     });
   }
 
@@ -789,6 +959,9 @@ const UI_HTML = `<!DOCTYPE html>
 <meta name="twitter:title" content="PostNest Mail — Free Temporary Email & Temp Mail Inbox">
 <meta name="twitter:description" content="Free temporary email with secret-code restore and Google login. Instant disposable inbox.">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"PostNest Mail","url":"https://postnest.cc.cd/","applicationCategory":"UtilitiesApplication","operatingSystem":"Web","description":"Free temporary email service with secret-code restore and Google login.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","name":"Md. Khalid Hasan Bhuiyan Shezan","url":"https://github.com/khalidhasanbhuiyan"}}</script>
+<meta name="theme-color" content="#0b1220">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%AC%3C/text%3E%3C/svg%3E">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -818,7 +991,7 @@ const UI_HTML = `<!DOCTYPE html>
   button {
     font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
     border: none; border-radius: 12px; padding: 12px 16px;
-    background: #0891b2; color: #fff; transition: background .15s, transform .1s;
+    background: radial-gradient(circle, rgba(8,145,178,.8), transparent 70%); color: #fff; transition: background .15s, transform .1s;
   }
   button:hover { background: #0e7490; }
   button:active { transform: scale(0.97); }
@@ -837,7 +1010,7 @@ const UI_HTML = `<!DOCTYPE html>
   .seg { display: inline-flex; background: #1e293b; border-radius: 12px; padding: 4px; gap: 4px; }
   .seg button { background: transparent; color: #7dd3fc; padding: 8px 16px; border-radius: 9px; }
   .seg button:hover { background: #334155; }
-  .seg button.active { background: #0891b2; color: #fff; }
+  .seg button.active { background: radial-gradient(circle, rgba(8,145,178,.8), transparent 70%); color: #fff; }
   .domain-select { font: inherit; font-size: 14px; font-weight: 600; color: #7dd3fc;
     background: #1e293b; border: 1.5px solid #334155; border-radius: 12px;
     padding: 9px 12px; outline: none; cursor: pointer; }
@@ -896,6 +1069,141 @@ const UI_HTML = `<!DOCTYPE html>
     font-size: 14px; font-weight: 600; opacity: 0; transition: all .25s; pointer-events: none;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Liquid Glass (iOS-style) */
+  body::before, body::after {
+    content: ""; position: fixed; border-radius: 50%; 
+    z-index: -1; pointer-events: none; opacity: .55;
+  }
+  body::before { width: 420px; height: 420px; background: radial-gradient(circle, rgba(8,145,178,.8), transparent 70%); top: -140px; left: -100px; }
+  body::after { width: 380px; height: 380px; background: radial-gradient(circle, rgba(13,148,136,.8), transparent 70%); bottom: -120px; right: -80px; }
+  .card {
+    background: linear-gradient(135deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 45%, rgba(255,255,255,.09));
+    -webkit-backdrop-filter: blur(12px) saturate(160%);
+    backdrop-filter: blur(12px) saturate(160%);
+    border: 1px solid rgba(255,255,255,.22);
+    box-shadow: 0 18px 40px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.35),
+      inset 0 -1px 0 rgba(255,255,255,.08);
+  }
+  .address, .code-box, .reader-text {
+    background: linear-gradient(135deg, rgba(255,255,255,.12), rgba(255,255,255,.03));
+    -webkit-backdrop-filter: blur(8px) saturate(140%);
+    backdrop-filter: blur(8px) saturate(140%);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.3);
+  }
+  button {
+    background: linear-gradient(135deg, rgba(34,211,238,.85), rgba(8,145,178,.75));
+    -webkit-backdrop-filter: blur(8px) saturate(150%);
+    backdrop-filter: blur(8px) saturate(150%);
+    border: 1px solid rgba(255,255,255,.28);
+    box-shadow: 0 8px 22px rgba(8,145,178,.35), inset 0 1px 0 rgba(255,255,255,.45);
+  }
+  button.ghost {
+    background: linear-gradient(135deg, rgba(255,255,255,.16), rgba(255,255,255,.05));
+    color: #a5f3fc;
+  }
+  button.danger {
+    background: linear-gradient(135deg, rgba(244,114,182,.28), rgba(190,24,93,.22));
+    color: #fbcfe8;
+  }
+  .seg, .domain-select, .custom-row input {
+    background: linear-gradient(135deg, rgba(255,255,255,.13), rgba(255,255,255,.04));
+    -webkit-backdrop-filter: blur(8px) saturate(140%);
+    backdrop-filter: blur(8px) saturate(140%);
+    border: 1px solid rgba(255,255,255,.2);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.28);
+  }
+  .history-item, .mail-item {
+    background: linear-gradient(135deg, rgba(255,255,255,.11), rgba(255,255,255,.03));
+    border: 1px solid rgba(255,255,255,.18);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.26);
+  }
+  .toast {
+    background: rgba(30,41,59,.55);
+    -webkit-backdrop-filter: blur(10px) saturate(160%);
+    backdrop-filter: blur(10px) saturate(160%);
+    border: 1px solid rgba(255,255,255,.25);
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    .card { background: rgba(15,23,42,.92); }
+  }
+
+  /* Smooth / lightweight */
+  html { scroll-behavior: smooth; }
+  body { -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
+  button, .mail-item, .history-item { touch-action: manipulation; }
+  .card { content-visibility: auto; contain-intrinsic-size: auto 320px; }
+  .mail-item, .history-item { contain: layout style; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { animation: none !important; transition: none !important; }
+  }
+
+  /* Readability fix: darker glass, stronger text */
+  .card {
+    background: linear-gradient(135deg, rgba(15,23,42,.88), rgba(15,23,42,.78));
+    border-color: rgba(255,255,255,.16);
+  }
+  .address, .code-box, .reader-text, .history-item, .mail-item,
+  .seg, .domain-select, .custom-row input {
+    background: rgba(2,6,23,.72);
+  }
+  body::before, body::after { opacity: .32; }
+  .hint, .h-time, .mail-time { color: #cbd5e1; }
+  .mail-subject { color: #f1f5f9; }
+
+  /* Ultra-lightweight: no blur, no heavy shadows */
+  * { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+      transition: none !important; animation: none !important; }
+  body::before, body::after { display: none; }
+  .card { content-visibility: visible; box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    background: #0f172a; }
+  button { box-shadow: none; }
+  .address, .code-box, .reader-text, .history-item, .mail-item { box-shadow: none; }
+
+  /* Light theme */
+  html[data-theme="light"] body { background: #eef4f8; color: #0f172a; }
+  html[data-theme="light"] .card { background: #ffffff; border-color: #d7e3ee; box-shadow: 0 4px 14px rgba(15,23,42,.08); }
+  html[data-theme="light"] .address, html[data-theme="light"] .code-box,
+  html[data-theme="light"] .reader-text, html[data-theme="light"] .history-item,
+  html[data-theme="light"] .mail-item, html[data-theme="light"] .seg,
+  html[data-theme="light"] .domain-select, html[data-theme="light"] .custom-row input {
+    background: #f1f7fb; color: #0f172a; border-color: #d7e3ee; }
+  html[data-theme="light"] .hint, html[data-theme="light"] .h-time,
+  html[data-theme="light"] .mail-time, html[data-theme="light"] .tagline { color: #475569; }
+  html[data-theme="light"] .mail-subject, html[data-theme="light"] .h-addr { color: #0f172a; }
+  html[data-theme="light"] button.ghost { background: #e0f2fe; color: #0369a1; }
+  html[data-theme="light"] .seg button { color: #475569; }
+  html[data-theme="light"] .seg button.active { background: #0891b2; color: #fff; }
+
+  /* Mobile */
+  @media (max-width: 640px) {
+    body { padding: 12px 10px 28px; }
+    h1 { font-size: 28px; }
+    .card { padding: 16px 14px; border-radius: 16px; }
+    .address { font-size: 15px; word-break: break-all; }
+    .address-row button { flex: 1 1 auto; }
+    button { padding: 10px 12px; font-size: 14px; }
+    .history-item { flex-direction: column; align-items: stretch; gap: 10px; }
+    .history-item > span { display: flex; flex-wrap: wrap; gap: 6px; }
+    .history-item > span button { flex: 1 1 auto; }
+    .h-addr { word-break: break-all; font-size: 14px; }
+    .custom-row { flex-direction: column; }
+    .custom-row input, .custom-row button { width: 100%; flex: none; height: 48px; }
+    .reader-head { flex-direction: column; align-items: stretch; }
+    .mail-from, .mail-subject { word-break: break-word; }
+    .seg button { padding: 8px 10px; font-size: 13px; }
+    .code-box { font-size: 14px; }
+  }
+
+  html[data-theme="light"] button.danger { background: #fce7f3; color: #9d174d; border-color: #f9a8d4; }
+  html[data-theme="light"] .badge { background: #0f766e; color: #fff; }
+  html[data-theme="light"] .badge.guest { background: #334155; color: #fff; }
+  html[data-theme="light"] .label, html[data-theme="light"] .gender-label { color: #0369a1; }
+  html[data-theme="light"] .toast { background: #0f172a; color: #fff; }
+  html[data-theme="light"] input::placeholder { color: #64748b; }
+  html[data-theme="light"] footer, html[data-theme="light"] .footer { color: #475569; }
+  html[data-theme="light"] a { color: #0369a1; }
 </style>
 </head>
 <body>
@@ -904,7 +1212,12 @@ const UI_HTML = `<!DOCTYPE html>
     <div class="logo">📬</div>
     <h1>Post<span class="nest">Nest</span> Mail</h1>
     <p class="tagline">Free temporary email with a secret code — sign in to keep addresses for life.</p>
-    <div class="auth-bar" id="authBar"></div>
+    <div class="seg" id="themeSeg" style="display:inline-flex;margin-top:10px">
+      <button type="button" data-theme="light">Light</button>
+      <button type="button" data-theme="dark">Dark</button>
+      <button type="button" data-theme="system">System</button>
+    </div>
+    <div class="auth-bar" id="authBar"><a href="https://postnest.cc.cd/auth/google"><button type="button">Sign in with Google</button></a><span>to keep your addresses for life</span></div>
   </header>
 
   <section class="card">
@@ -921,11 +1234,15 @@ const UI_HTML = `<!DOCTYPE html>
         <option value="postnest.cc.cd">@postnest.cc.cd</option>
         <option value="inboxnest.cc.cd">@inboxnest.cc.cd</option>
         <option value="postinbox.cc.cd">@postinbox.cc.cd</option>
+        <option value="postnest.kz.ci">@postnest.kz.ci</option>
+        <option value="inboxnest.pvf.cc">@inboxnest.pvf.cc</option>
+        <option value="postinbox.xyz.ci">@postinbox.xyz.ci</option>
       </select>
     </div>
     <div class="address-row">
       <div class="address" id="address">…</div>
       <button id="copyBtn" type="button">Copy</button>
+      <button id="qrBtn" class="ghost" type="button">Backup</button>
       <button id="newBtn" class="ghost" type="button">↻ New address</button>
     </div>
     <div class="code-row">
@@ -935,12 +1252,10 @@ const UI_HTML = `<!DOCTYPE html>
       <button id="codeCopy" class="ghost" type="button">Copy code</button>
       <span class="badge guest" id="lifetimeBadge">Guest</span>
     </div>
-    <p class="hint">Save your secret code — it is the only way to restore this inbox on another device.</p>
     <div class="custom-row">
       <input id="customInput" type="text" placeholder="Choose your own name (e.g. hello)" maxlength="64" autocomplete="off">
       <button id="customBtn" class="ghost" type="button">Use this name</button>
     </div>
-    <p class="hint">Claim any name on the selected domain — mail to your claimed address arrives here instantly.</p>
     <div class="restore-box">
       <div class="label" style="margin-top:16px">Restore email</div>
       <div class="custom-row" style="margin-top:0">
@@ -948,12 +1263,14 @@ const UI_HTML = `<!DOCTYPE html>
         <input id="restoreCode" type="text" placeholder="Secret code (PN-XXXX-XXXX)" maxlength="20" autocomplete="off">
         <button id="restoreBtn" class="ghost" type="button">Restore</button>
       </div>
+      <div id="historyBulk"></div>
       <div id="historyList"></div>
     </div>
   </section>
 
   <section class="card hidden" id="myCard">
     <div class="label">My addresses <span id="myUsage" style="text-transform:none;letter-spacing:0;color:#94a3b8"></span></div>
+    <div id="myBulk"></div>
     <div id="myList"></div>
   </section>
 
@@ -966,14 +1283,23 @@ const UI_HTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="reader-meta" id="readerMeta"></div>
+    <div id="readerExtras"></div>
     <div id="readerBody"></div>
   </section>
 
   <section class="card" id="inboxCard">
     <div class="inbox-head">
       <div class="label"><span class="dot"></span>Inbox</div>
-      <button id="refreshBtn" class="ghost" type="button">Refresh</button>
+      <span>
+        <button id="notifyBtn" class="ghost" type="button">🔔 Notify</button>
+        <button id="refreshBtn" class="ghost" type="button">Refresh</button>
+        <span id="refreshCountdown" class="h-time"></span>
+      </span>
     </div>
+    <div class="custom-row">
+      <input id="searchInput" type="search" placeholder="Search sender or subject…" autocomplete="off">
+    </div>
+    <div id="mailBulk"></div>
     <div id="inboxList"></div>
     <div class="empty" id="emptyState">
       <div class="big">📭</div>
@@ -991,10 +1317,33 @@ const UI_HTML = `<!DOCTYPE html>
 
 <script>
 (function () {
+  var themePref = "system";
+  try { themePref = localStorage.getItem("postnest-theme") || "system"; } catch (e) {}
+  function applyTheme() {
+    var dark = themePref === "dark" ||
+      (themePref === "system" && window.matchMedia &&
+       window.matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    document.querySelectorAll("#themeSeg button").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-theme") === themePref);
+    });
+  }
+  document.querySelectorAll("#themeSeg button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      themePref = b.getAttribute("data-theme");
+      try { localStorage.setItem("postnest-theme", themePref); } catch (e) {}
+      applyTheme();
+    });
+  });
+  if (window.matchMedia) {
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) mq.addEventListener("change", applyTheme);
+  }
+  applyTheme();
   var DOMAIN = "postnest.cc.cd";
-  var DOMAINS = ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd"];
+  var DOMAINS = ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd", "postnest.kz.ci", "inboxnest.pvf.cc", "postinbox.xyz.ci"];
   var domain = DOMAIN;
-  try { domain = localStorage.getItem("postnest-domain") || DOMAIN; } catch (e) {}
+  domain = DOMAINS[Math.floor(Math.random() * DOMAINS.length)];
   if (DOMAINS.indexOf(domain) === -1) domain = DOMAIN;
   var gender = "both";
   try { gender = localStorage.getItem("postnest-gender") || "both"; } catch (e) {}
@@ -1055,18 +1404,115 @@ const UI_HTML = `<!DOCTYPE html>
       code ? (codeShown ? code : "••••••••••") : "—";
     document.getElementById("codeToggle").textContent = codeShown ? "Hide" : "Show";
     var badge = document.getElementById("lifetimeBadge");
-    if (isOwned(address)) { badge.textContent = "Lifetime"; badge.className = "badge"; }
+    if (isOwned(address)) { badge.textContent = "Saved · Lifetime"; badge.className = "badge"; }
     else { badge.textContent = "Guest — mail deletes after 7 days"; badge.className = "badge guest"; }
+  }
+  function openInboxPopup(addr) {
+    var old = document.getElementById("inboxPopup");
+    if (old) old.remove();
+    var overlay = document.createElement("div");
+    overlay.id = "inboxPopup";
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:60;" +
+      "display:flex;align-items:center;justify-content:center;padding:16px";
+    overlay.innerHTML =
+      '<div class="card" style="max-width:640px;width:100%;max-height:85vh;overflow:auto;margin:0">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px">' +
+      '<b style="word-break:break-all">' + esc(addr) + '</b>' +
+      '<button type="button" class="ghost" id="popupClose">Close</button></div>' +
+      '<div id="popupMails" style="margin-top:12px">Loading…</div></div>';
+    document.body.appendChild(overlay);
+    overlay.addEventListener("click", function (e) { if (e.target === overlay) overlay.remove(); });
+    document.getElementById("popupClose").addEventListener("click", function () { overlay.remove(); });
+    var c = loadCodes()[addr] || "";
+    fetch("/api/mails?address=" + encodeURIComponent(addr),
+      { headers: c ? { "x-secret-code": c } : {} })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data && data.mails && data.mails.length) return data;
+        return new Promise(function (res) { setTimeout(res, 800); }).then(function () {
+          return fetch("/api/mails?address=" + encodeURIComponent(addr),
+            { headers: c ? { "x-secret-code": c } : {} }).then(function (r) { return r.json(); });
+        });
+      })
+      .then(function (data) {
+        var box2 = document.getElementById("popupMails");
+        if (!box2) return;
+        if (!data.mails) {
+          box2.innerHTML = '<p class="hint">Could not load inbox (' +
+            esc(data.error || "error") + '). Close and try again.</p>'; return;
+        }
+        if (!data.mails.length) {
+          box2.innerHTML = '<p class="hint">No mail yet for this address.</p>'; return;
+        }
+        box2.innerHTML = "";
+        data.mails.forEach(function (m) {
+          var btn = document.createElement("button");
+          btn.type = "button"; btn.className = "mail-item"; btn.style.width = "100%";
+          btn.innerHTML = '<div class="mail-from">' + esc(m.sender || "Unknown") + "</div>" +
+            '<div class="mail-subject">' + esc(m.subject || "(no subject)") + "</div>" +
+            '<div class="mail-time">' + esc(relTime(m.created_at)) + "</div>";
+          btn.addEventListener("click", function () {
+            overlay.remove();
+            setAddress(addr, c);
+            setTimeout(function () { openMail(m.id); }, 50);
+          });
+          box2.appendChild(btn);
+        });
+      })
+      .catch(function () {
+        var box2 = document.getElementById("popupMails");
+        if (box2) box2.textContent = "Could not load inbox.";
+      });
   }
   function renderHistory() {
     var box = document.getElementById("historyList");
-    var hist = loadHistory().filter(function (h) { return h.address !== address; });
-    if (!hist.length) { box.innerHTML = ""; return; }
+    var hist = loadHistory();
+    if (!hist.length) { box.innerHTML = ""; document.getElementById("historyBulk").innerHTML = ""; return; }
     box.innerHTML = hist.map(function (h) {
-      return '<div class="history-item"><div><div class="h-addr">' + esc(h.address) +
-        '</div><div class="h-time">' + esc(new Date(h.at).toLocaleString()) +
-        '</div></div><button type="button" class="ghost" data-restore="' + esc(h.address) + '">Restore</button></div>';
+      return '<div class="history-item"><label style="display:flex;gap:10px;align-items:center">' +
+        '<input type="checkbox" class="hist-check" data-addr="' + esc(h.address) + '" style="width:18px;height:18px">' +
+        '<span><span class="h-addr" data-openaddr="' + esc(h.address) + '" style="cursor:pointer;color:#22d3ee">' + esc(h.address) + '</span> ' +
+        '<span class="badge" data-count="' + esc(h.address) + '">…</span><br>' +
+        '<span class="h-time">' + esc(new Date(h.at).toLocaleString()) + '</span><br>' +
+        '<span class="h-time">Restore code: <b>' + esc(loadCodes()[h.address] || "—") + '</b></span></span></label>' +
+        '<span>' +
+        '<button type="button" class="ghost" data-copyemail="' + esc(h.address) + '">Copy email</button> ' +
+        '<button type="button" class="ghost" data-copycode="' + esc(h.address) + '">Backup</button> ' +
+        '<button type="button" class="danger" data-histdelete="' + esc(h.address) + '">Delete</button></span></div>';
     }).join("");
+    bulkBar("historyBulk", ".hist-check");
+    box.querySelectorAll("[data-openaddr]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        openInboxPopup(el.getAttribute("data-openaddr"));
+      });
+    });
+    fetch("/api/counts", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items: hist.map(function (h) {
+        return { address: h.address, code: loadCodes()[h.address] || "" };
+      }) }),
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      document.querySelectorAll("[data-count]").forEach(function (el) {
+        var n = data.counts ? data.counts[el.getAttribute("data-count")] : undefined;
+        el.textContent = n === undefined ? "" : n + (n === 1 ? " message" : " messages");
+      });
+    }).catch(function () {});
+    box.querySelectorAll("[data-copyemail]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        copyText(b.getAttribute("data-copyemail"), "Email copied!");
+      });
+    });
+    box.querySelectorAll("[data-copycode]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var addr2 = b.getAttribute("data-copycode");
+        var c = loadCodes()[addr2];
+        if (c) copyText(addr2 + " | " + c, "Email + restore code copied!");
+        else toast("No restore code saved for this address");
+      });
+    });
+    box.querySelectorAll("[data-histdelete]").forEach(function (b) {
+      b.addEventListener("click", function () { deleteAddresses([b.getAttribute("data-histdelete")]); });
+    });
     box.querySelectorAll("[data-restore]").forEach(function (b) {
       b.addEventListener("click", function () {
         var addr = b.getAttribute("data-restore");
@@ -1089,9 +1535,6 @@ const UI_HTML = `<!DOCTYPE html>
     addressEl.textContent = address;
     try {
       localStorage.setItem("postnest-address", address);
-      var hist = loadHistory().filter(function (h) { return h.address !== address; });
-      hist.unshift({ address: address, at: Date.now() });
-      localStorage.setItem("postnest-history", JSON.stringify(hist.slice(0, 10)));
     } catch (e) {}
     paintCode();
     closeReader();
@@ -1100,6 +1543,55 @@ const UI_HTML = `<!DOCTYPE html>
   }
   function authHeaders() {
     return code ? { "x-secret-code": code } : {};
+  }
+  function authHeadersFor(addr) {
+    var c = loadCodes()[addr] || (addr === address ? code : "");
+    return c ? { "x-secret-code": c } : {};
+  }
+  function deleteAddresses(list) {
+    if (!list.length) { toast("Select at least one address first"); return; }
+    var msg = "⚠️ PERMANENT DELETE\\n\\n" + list.length + " address(es) and ALL their mail will be deleted forever:\\n\\n" +
+      list.join("\\n") + "\\n\\nThis cannot be undone. Delete permanently?";
+    if (!confirm(msg)) return;
+    Promise.all(list.map(function (addr) {
+      return fetch("/api/address?address=" + encodeURIComponent(addr),
+        { method: "DELETE", headers: authHeadersFor(addr) })
+        .then(function (r) { return r.json(); })
+        .then(function (d) { return d && d.ok; })
+        .catch(function () { return false; });
+    })).then(function (results) {
+      var okCount = results.filter(Boolean).length;
+      // Forget deleted addresses locally too.
+      try {
+        var codes = loadCodes();
+        list.forEach(function (a) { delete codes[a]; });
+        localStorage.setItem("postnest-codes", JSON.stringify(codes));
+        var hist = loadHistory().filter(function (h) { return list.indexOf(h.address) === -1; });
+        localStorage.setItem("postnest-history", JSON.stringify(hist));
+      } catch (e) {}
+      toast(okCount + " address(es) permanently deleted");
+      if (list.indexOf(address) > -1) newAddress();
+      refreshMe(); renderHistory();
+    });
+  }
+  function bulkBar(elId, checkboxSelector) {
+    var bar = document.getElementById(elId);
+    bar.innerHTML =
+      '<div class="custom-row" style="margin:4px 0 8px">' +
+      '<button type="button" class="ghost" data-selectall>Select all</button>' +
+      '<button type="button" class="danger" data-deleteselected>Delete selected</button></div>';
+    bar.querySelector("[data-selectall]").addEventListener("click", function () {
+      var boxes = document.querySelectorAll(checkboxSelector);
+      var allChecked = Array.prototype.every.call(boxes, function (c) { return c.checked; });
+      boxes.forEach(function (c) { c.checked = !allChecked; });
+    });
+    bar.querySelector("[data-deleteselected]").addEventListener("click", function () {
+      var picked = [];
+      document.querySelectorAll(checkboxSelector).forEach(function (c) {
+        if (c.checked) picked.push(c.getAttribute("data-addr"));
+      });
+      deleteAddresses(picked);
+    });
   }
   function claim(payload) {
     return fetch("/api/address", {
@@ -1122,8 +1614,99 @@ const UI_HTML = `<!DOCTYPE html>
       } else toast("Could not create address, try again");
     }).catch(function () { toast("Could not create address, try again"); });
   }
+  var mailCache = [], seenIds = null;
+  function relTime(ts) {
+    var d = Date.now() - ts;
+    if (d < 60000) return "just now";
+    if (d < 3600000) return Math.floor(d / 60000) + " min ago";
+    if (d < 86400000) return Math.floor(d / 3600000) + " hr ago";
+    return new Date(ts).toLocaleDateString();
+  }
+  function renderInbox() {
+    var q = (document.getElementById("searchInput").value || "").toLowerCase();
+    var mails = mailCache.filter(function (m) {
+      return !q || (m.sender || "").toLowerCase().indexOf(q) > -1 ||
+        (m.subject || "").toLowerCase().indexOf(q) > -1;
+    });
+    listEl.innerHTML = "";
+    emptyEl.style.display = mails.length ? "none" : "block";
+    if (!mails.length) emptyEl.innerHTML = mailCache.length
+      ? '<div class="big">🔍</div><div>No mail matches your search.</div>'
+      : '<div class="big">📭</div><div>No mail yet.<br>Send something to your address and it will appear here.</div>';
+    mails.forEach(function (m) {
+      var row = document.createElement("div");
+      row.style.display = "flex"; row.style.gap = "8px"; row.style.alignItems = "stretch";
+      var check = document.createElement("input");
+      check.type = "checkbox"; check.className = "mail-check";
+      check.setAttribute("data-id", m.id);
+      check.style.width = "18px"; check.style.height = "18px"; check.style.marginTop = "24px";
+      var btn = document.createElement("button");
+      btn.className = "mail-item"; btn.type = "button"; btn.style.flex = "1";
+      btn.innerHTML =
+        '<div class="mail-from">' + esc(m.sender || "Unknown sender") + "</div>" +
+        '<div class="mail-subject">' + esc(m.subject || "(no subject)") + "</div>" +
+        '<div class="mail-time">' + esc(relTime(m.created_at)) + " · " +
+        esc(new Date(m.created_at).toLocaleString()) +
+        (m.otp ? ' · <span class="badge" data-otp="' + esc(m.otp) + '" title="Tap to copy">📋 ' + esc(m.otp) + "</span>" : "") + "</div>";
+      btn.addEventListener("click", function (e) {
+        var otpEl = e.target.closest ? e.target.closest("[data-otp]") : null;
+        if (otpEl) { copyText(otpEl.getAttribute("data-otp"), "Code copied!"); return; }
+        openMail(m.id);
+      });
+      btn.addEventListener("pointerenter", function () {
+        if (!mailDetailCache[m.id]) {
+          fetch("/api/mail?html=1&id=" + encodeURIComponent(m.id), { headers: authHeaders() })
+            .then(function (r) { return r.json(); })
+            .then(function (d) { if (d && !d.error) mailDetailCache[m.id] = d; })
+            .catch(function () {});
+        }
+      });
+      var del = document.createElement("button");
+      del.type = "button"; del.className = "danger"; del.textContent = "Delete";
+      del.style.marginTop = "10px";
+      del.addEventListener("click", function () { deleteMails([m.id]); });
+      row.appendChild(check); row.appendChild(btn); row.appendChild(del);
+      listEl.appendChild(row);
+    });
+    var bar = document.getElementById("mailBulk");
+    if (mailCache.length) {
+      bar.innerHTML =
+        '<div class="custom-row" style="margin:4px 0 0">' +
+        '<button type="button" class="ghost" id="mailSelectAll">Select all</button>' +
+        '<button type="button" class="danger" id="mailDeleteSelected">Delete selected</button></div>';
+      document.getElementById("mailSelectAll").addEventListener("click", function () {
+        var boxes = document.querySelectorAll(".mail-check");
+        var allChecked = Array.prototype.every.call(boxes, function (c) { return c.checked; });
+        boxes.forEach(function (c) { c.checked = !allChecked; });
+      });
+      document.getElementById("mailDeleteSelected").addEventListener("click", function () {
+        var picked = [];
+        document.querySelectorAll(".mail-check").forEach(function (c) {
+          if (c.checked) picked.push(c.getAttribute("data-id"));
+        });
+        deleteMails(picked);
+      });
+    } else bar.innerHTML = "";
+  }
+  function deleteMails(ids) {
+    if (!ids.length) { toast("Select at least one email first"); return; }
+    if (!confirm("⚠️ PERMANENT DELETE\\n\\n" + ids.length +
+      " email(s) will be deleted forever. This cannot be undone. Delete permanently?")) return;
+    Promise.all(ids.map(function (id) {
+      return fetch("/api/mail?id=" + encodeURIComponent(id),
+        { method: "DELETE", headers: authHeaders() })
+        .then(function (r) { return r.ok; }).catch(function () { return false; });
+    })).then(function (results) {
+      toast(results.filter(Boolean).length + " email(s) permanently deleted");
+      seenIds = null;
+      loadInbox();
+    });
+  }
+  var inboxSeq = 0;
   function loadInbox() {
     if (!address || locked) return;
+    var seq = ++inboxSeq;
+    var forAddress = address;
     fetch("/api/mails?address=" + encodeURIComponent(address), { headers: authHeaders() })
       .then(function (r) {
         if (r.status === 403) {
@@ -1137,43 +1720,93 @@ const UI_HTML = `<!DOCTYPE html>
         return r.json();
       })
       .then(function (data) {
-        if (!data) return;
-        var mails = data.mails || [];
-        listEl.innerHTML = "";
-        emptyEl.style.display = mails.length ? "none" : "block";
-        if (!mails.length) {
-          emptyEl.innerHTML = '<div class="big">📭</div><div>No mail yet.<br>' +
-            'Send something to your address and it will appear here.</div>';
+        if (!data || seq !== inboxSeq || forAddress !== address) return;
+        mailCache = data.mails || [];
+        var fresh = mailCache.filter(function (m) { return seenIds && !seenIds[m.id]; });
+        if (fresh.length) {
+          toast("New mail from " + (fresh[0].sender || "unknown"));
+          if (window.Notification && Notification.permission === "granted") {
+            try { new Notification("PostNest — new mail", { body: fresh[0].subject || "" }); } catch (e) {}
+          }
         }
-        mails.forEach(function (m) {
-          var btn = document.createElement("button");
-          btn.className = "mail-item"; btn.type = "button";
-          btn.innerHTML =
-            '<div class="mail-from">' + esc(m.sender || "Unknown sender") + "</div>" +
-            '<div class="mail-subject">' + esc(m.subject || "(no subject)") + "</div>" +
-            '<div class="mail-time">' + esc(new Date(m.created_at).toLocaleString()) + "</div>";
-          btn.addEventListener("click", function () { openMail(m.id); });
-          listEl.appendChild(btn);
-        });
+        seenIds = {};
+        mailCache.forEach(function (m) { seenIds[m.id] = 1; });
+        document.title = mailCache.length
+          ? "(" + mailCache.length + ") PostNest Mail" : "PostNest Mail — free temporary email";
+        renderInbox();
       })
       .catch(function () { /* keep old list on transient errors */ });
   }
+  var mailDetailCache = {};
   function openMail(id) {
-    fetch("/api/mail?id=" + encodeURIComponent(id), { headers: authHeaders() })
-      .then(function (r) { return r.json(); })
+    // Open instantly with what we already know; body fills in when it arrives.
+    var known = mailCache.filter(function (x) { return x.id === id; })[0] || {};
+    document.getElementById("readerSubject").textContent = known.subject || "(no subject)";
+    document.getElementById("readerMeta").textContent = "From: " + (known.sender || "unknown");
+    document.getElementById("readerExtras").innerHTML = "";
+    document.getElementById("readerBody").innerHTML =
+      '<div class="reader-text">Loading…</div>';
+    readerCard.classList.remove("hidden");
+    inboxCard.classList.add("hidden");
+    var cached = mailDetailCache[id];
+    var request = cached ? Promise.resolve(cached)
+      : fetch("/api/mail?html=1&id=" + encodeURIComponent(id), { headers: authHeaders() })
+          .then(function (r) { return r.json(); })
+          .then(function (m) { if (m && !m.error) mailDetailCache[id] = m; return m; });
+    request
       .then(function (m) {
         if (!m || m.error) { toast("Mail not found"); return; }
         currentId = m.id;
         document.getElementById("readerSubject").textContent = m.subject || "(no subject)";
         document.getElementById("readerMeta").textContent =
           "From: " + (m.sender || "unknown") + "  ·  " + new Date(m.created_at).toLocaleString();
+        var extras = document.getElementById("readerExtras");
+        extras.innerHTML = "";
+        var codeMatch = /\b(\d{4,8})\b/.exec((m.subject || "") + " " + (m.body_text || ""));
+        if (codeMatch && /code|otp|verif|pin/i.test((m.subject || "") + " " + (m.body_text || ""))) {
+          var chip = document.createElement("button");
+          chip.type = "button"; chip.className = "ghost"; chip.style.marginBottom = "12px";
+          chip.textContent = "📋 Copy code: " + codeMatch[1];
+          chip.addEventListener("click", function () { copyText(codeMatch[1], "Code copied!"); });
+          extras.appendChild(chip);
+        }
+        if (m.verify_url) {
+          var vchip = document.createElement("a");
+          vchip.href = m.verify_url; vchip.target = "_blank";
+          vchip.rel = "noopener noreferrer";
+          vchip.style.cssText = "display:inline-block;margin:0 8px 12px 0;padding:10px 16px;" +
+            "border-radius:12px;background:#164e63;color:#a5f3fc;text-decoration:none;font-weight:600";
+          var vhost = m.verify_url;
+          try { vhost = new URL(m.verify_url).hostname; } catch (e) {}
+          vchip.textContent = "🔗 Open verification link (" + vhost + ")";
+          extras.appendChild(vchip);
+        }
+        if (m.attachments && m.attachments.length) {
+          var att = document.createElement("p");
+          att.className = "hint"; att.style.margin = "0 0 12px";
+          att.textContent = "📎 Attachments (not stored): " + m.attachments.join(", ");
+          extras.appendChild(att);
+        }
         var body = document.getElementById("readerBody");
         body.innerHTML = "";
         if (m.body_html) {
           var frame = document.createElement("iframe");
           frame.className = "mail-frame";
-          frame.setAttribute("sandbox", "");
-          frame.srcdoc = m.body_html;
+          frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+          var blockedHtml = m.body_html
+            .replace(/<img([^>]*?)\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '<img$1 data-blocked-src=$2')
+            .replace(/\ssrcset\s*=\s*("[^"]*"|'[^']*')/gi, ' data-blocked-srcset=$1')
+            .replace(/url\(\s*['"]?https?:[^)]+\)/gi, 'url()');
+          frame.srcdoc = blockedHtml;
+          if (blockedHtml !== m.body_html) {
+            var loadBtn = document.createElement("button");
+            loadBtn.type = "button"; loadBtn.className = "ghost"; loadBtn.style.marginBottom = "12px";
+            loadBtn.textContent = "🖼 Remote images blocked — Load images";
+            loadBtn.addEventListener("click", function () {
+              frame.srcdoc = m.body_html; loadBtn.remove();
+            });
+            extras.appendChild(loadBtn);
+          }
           body.appendChild(frame);
         } else {
           var pre = document.createElement("div");
@@ -1181,9 +1814,7 @@ const UI_HTML = `<!DOCTYPE html>
           pre.textContent = m.body_text || "(empty message)";
           body.appendChild(pre);
         }
-        readerCard.classList.remove("hidden");
-        inboxCard.classList.add("hidden");
-        window.scrollTo({ top: 0, behavior: "smooth" });
+
       })
       .catch(function () { toast("Could not load mail"); });
   }
@@ -1219,28 +1850,75 @@ const UI_HTML = `<!DOCTYPE html>
       "· " + me.addresses.length + " / " + limit + " addresses" +
       (me.addresses.length >= limit ? " — limit reached" : "");
     if (!me.addresses.length) {
-      box.innerHTML = '<p class="hint">No addresses yet. Tap New address to create one.</p>';
+      box.innerHTML = '';
       return;
     }
     box.innerHTML = me.addresses.map(function (a) {
-      return '<div class="history-item"><div><div class="h-addr">' + esc(a.address) +
-        '</div><div class="h-time">Lifetime address</div></div>' +
-        '<button type="button" class="ghost" data-open="' + esc(a.address) + '">Open inbox</button></div>';
+      return '<div class="history-item"><label style="display:flex;gap:10px;align-items:center">' +
+        '<input type="checkbox" class="my-check" data-addr="' + esc(a.address) + '" style="width:18px;height:18px">' +
+        '<span><span class="h-addr">' + esc(a.address) + '</span><br>' +
+        '<span class="h-time">Lifetime address</span></span></label>' +
+        '<span><button type="button" class="ghost" data-open="' + esc(a.address) + '">Open inbox</button> ' +
+        '<button type="button" class="danger" data-delete="' + esc(a.address) + '">Delete</button></span></div>';
     }).join("");
+    bulkBar("myBulk", ".my-check");
+    box.querySelectorAll("[data-delete]").forEach(function (b) {
+      b.addEventListener("click", function () { deleteAddresses([b.getAttribute("data-delete")]); });
+    });
     box.querySelectorAll("[data-open]").forEach(function (b) {
       b.addEventListener("click", function () {
         setAddress(b.getAttribute("data-open"), loadCodes()[b.getAttribute("data-open")] || "");
       });
     });
   }
+  var migrated = false;
   function refreshMe() {
     return fetch("/api/me").then(function (r) { return r.json(); })
-      .then(function (data) { me = data || { user: null, addresses: [] }; paintAuth(); paintMy(); paintCode(); })
+      .then(function (data) {
+        me = data || { user: null, addresses: [] };
+        paintAuth(); paintMy(); paintCode();
+        // Google sync: attach this browser's saved guest addresses to the account.
+        if (me.user && !migrated) {
+          migrated = true;
+          var owned = {};
+          me.addresses.forEach(function (a) { owned[a.address] = 1; });
+          var pending = loadHistory().filter(function (h) {
+            return !owned[h.address] && loadCodes()[h.address];
+          });
+          if (pending.length) {
+            Promise.all(pending.map(function (h) {
+              return fetch("/api/restore", {
+                method: "POST", headers: { "content-type": "application/json" },
+                body: JSON.stringify({ address: h.address, code: loadCodes()[h.address] }),
+              }).catch(function () {});
+            })).then(function () {
+              toast("Your saved addresses are now synced to your account");
+              migrated = true;
+              fetch("/api/me").then(function (r) { return r.json(); })
+                .then(function (d) { me = d; paintAuth(); paintMy(); paintCode(); })
+                .catch(function () {});
+            });
+          }
+        }
+      })
       .catch(function () {});
   }
 
+  document.getElementById("qrBtn").addEventListener("click", function () {
+    if (address && code) copyText(address + " | " + code, "Email + restore code copied!");
+    else if (address) copyText(address, "Address copied!");
+  });
   document.getElementById("copyBtn").addEventListener("click", function () {
-    copyText(address, "Address copied!");
+    copyText(address, "Address copied — saved to your email list");
+    if (address) {
+      try {
+        var hist = loadHistory().filter(function (h) { return h.address !== address; });
+        hist.unshift({ address: address, at: Date.now() });
+        localStorage.setItem("postnest-history", JSON.stringify(hist.slice(0, 30)));
+      } catch (e) {}
+      if (code) saveCode(address, code);
+      renderHistory();
+    }
   });
   document.getElementById("codeToggle").addEventListener("click", function () {
     codeShown = !codeShown; paintCode();
@@ -1271,7 +1949,7 @@ const UI_HTML = `<!DOCTYPE html>
   domainSelect.value = domain;
   domainSelect.addEventListener("change", function () {
     domain = domainSelect.value;
-    try { localStorage.setItem("postnest-domain", domain); } catch (e) {}
+    
     toast("@" + domain + " selected — tap New address");
   });
   document.getElementById("customBtn").addEventListener("click", function () {
@@ -1295,11 +1973,30 @@ const UI_HTML = `<!DOCTYPE html>
       } else toast("Could not claim that name");
     }).catch(function () { toast("Could not claim that name"); });
   });
+  function autoCaptureRestore(text) {
+    var emailMatch = /[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(text || "");
+    var codeMatch = /PN-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4})?/.exec(text || "");
+    if (emailMatch) document.getElementById("restoreInput").value = emailMatch[0].toLowerCase();
+    if (codeMatch) document.getElementById("restoreCode").value = codeMatch[0];
+    if (emailMatch && codeMatch) toast("Email + code captured — tap Restore inbox");
+  }
+  ["restoreInput", "restoreCode"].forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener("paste", function (e) {
+      var text = (e.clipboardData || window.clipboardData).getData("text");
+      if (text && /PN-/.test(text)) { e.preventDefault(); autoCaptureRestore(text); }
+    });
+    el.addEventListener("input", function () {
+      if (/PN-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4})?/.test(el.value) && el.value.indexOf("@") > -1) {
+        autoCaptureRestore(el.value);
+      }
+    });
+  });
   document.getElementById("restoreBtn").addEventListener("click", function () {
     var value = document.getElementById("restoreInput").value.trim().toLowerCase();
-    var restoreCode = document.getElementById("restoreCode").value.trim().toUpperCase();
+    var restoreCode = document.getElementById("restoreCode").value.trim();
     if (value && value.indexOf("@") === -1) value = value + "@" + domain;
-    if (!/^[a-z0-9][a-z0-9._-]{0,63}@(postnest|inboxnest|postinbox)\.cc\.cd$/.test(value) || !restoreCode) {
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9.-]+\.[a-z]{2,}$/.test(value) || !restoreCode) {
       toast("Enter the address and its secret code"); return;
     }
     fetch("/api/restore", {
@@ -1321,7 +2018,14 @@ const UI_HTML = `<!DOCTYPE html>
       })
       .catch(function () { toast("Restore failed — check the address and secret code"); });
   });
-  document.getElementById("refreshBtn").addEventListener("click", function () { locked = false; loadInbox(); });
+  document.getElementById("refreshBtn").addEventListener("click", function () { locked = false; countdown = 5; loadInbox(); });
+  document.getElementById("searchInput").addEventListener("input", renderInbox);
+  document.getElementById("notifyBtn").addEventListener("click", function () {
+    if (!window.Notification) { toast("Notifications not supported here"); return; }
+    Notification.requestPermission().then(function (perm) {
+      toast(perm === "granted" ? "New-mail notifications on" : "Notifications blocked");
+    });
+  });
   document.getElementById("backBtn").addEventListener("click", function () { closeReader(); loadInbox(); });
   document.getElementById("deleteBtn").addEventListener("click", function () {
     if (!currentId) return;
@@ -1344,9 +2048,29 @@ const UI_HTML = `<!DOCTYPE html>
     }
   });
 
+  var countdown = 5;
+  var pollStartedAt = Date.now();
+  function nextPollDelay() {
+    var mins = (Date.now() - pollStartedAt) / 60000;
+    return mins < 2 ? 5 : mins < 10 ? 15 : 30;
+  }
+  function paintCountdown() {
+    var el = document.getElementById("refreshCountdown");
+    if (el) el.textContent = "Auto-refresh in " + countdown + "s";
+  }
+  paintCountdown();
   setInterval(function () {
-    if (readerCard.classList.contains("hidden")) loadInbox();
-  }, 10000);
+    if (document.hidden) return;
+    countdown--;
+    if (countdown <= 0) {
+      countdown = nextPollDelay();
+      if (readerCard.classList.contains("hidden")) loadInbox();
+    }
+    paintCountdown();
+  }, 1000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { pollStartedAt = Date.now(); countdown = 5; paintCountdown(); loadInbox(); }
+  });
 })();
 </script>
 </body>
@@ -1359,7 +2083,7 @@ export default {
 
   async fetch(request, env, ctx) {
     try {
-      return await handleFetch(request, env);
+      return withSecurity(await handleFetch(request, env));
     } catch (err) {
       console.error("fetch handler error:", err && err.message ? err.message : err);
       return json({ error: "internal error" }, 500);
@@ -1381,6 +2105,8 @@ export default {
           "DELETE FROM addresses WHERE user_id IS NULL AND " +
             "COALESCE(last_used_at, created_at, 0) < ?",
         ).bind(now - GUEST_ADDRESS_RETENTION_MS).run();
+        await env.DB.prepare("DELETE FROM rate_limits WHERE window_start < ?")
+          .bind(now - 86400000).run();
         await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?")
           .bind(now).run();
       })(),
