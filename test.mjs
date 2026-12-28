@@ -141,7 +141,7 @@ const claimRes = await worker.fetch(new Request("https://postnest.cc.cd/api/addr
 assert.equal(claimRes.status, 200);
 const claim = await claimRes.json();
 assert.equal(claim.address, "claimtest@postnest.cc.cd");
-assert.match(claim.code, /^PN-[A-Z2-9]{4}-[A-Z2-9]{4}$/, "code format");
+assert.match(claim.code, /^PN-[A-Za-z2-9]{4}-[A-Za-z2-9]{4}-[A-Za-z2-9]{4}$/, "code format");
 assert.equal(claim.lifetime, false, "guest claim not lifetime");
 // Only the hash is stored.
 const storedRow = db.prepare("SELECT code_hash FROM addresses WHERE address = ?")
@@ -288,7 +288,11 @@ const full = await (await worker.fetch(new Request(
   "https://postnest.cc.cd/api/mail?id=" + list.mails[0].id,
   { headers: { "x-secret-code": claim.code } }), mockEnv, {})).json();
 assert.ok(full.body_text.includes("482913"), "gzip body round-trips");
-assert.ok(full.body_html.includes("482913"), "gzip html round-trips");
+assert.equal(full.has_html, true, "has_html flag");
+const fullHtml = await (await worker.fetch(new Request(
+  "https://postnest.cc.cd/api/mail?html=1&id=" + list.mails[0].id,
+  { headers: { "x-secret-code": claim.code } }), mockEnv, {})).json();
+assert.ok(fullHtml.body_html.includes("482913"), "gzip html round-trips");
 console.log("ok 9 email gzip store + decompress read");
 
 // 10) Scheduled cleanup: guest old mail deleted, account mail kept,
@@ -320,7 +324,7 @@ console.log("ok 10 cleanup keeps account mail, deletes guest mail/address/sessio
 const health = await (await worker.fetch(
   new Request("https://postnest.cc.cd/api/health"), mockEnv, {})).json();
 assert.deepEqual(health.domains,
-  ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd"], "health lists domains");
+  ["postnest.cc.cd", "inboxnest.cc.cd", "postinbox.cc.cd", "postnest.kz.ci", "inboxnest.pvf.cc", "postinbox.xyz.ci"], "health lists domains");
 assert.ok(uiText.includes('id="domainSelect"'), "UI has domain selector");
 assert.ok(uiText.includes("@inboxnest.cc.cd") && uiText.includes("@postinbox.cc.cd"),
   "UI selector lists new domains");
@@ -366,13 +370,13 @@ await waited;
 assert.ok(db.prepare("SELECT id FROM mails WHERE address = ?")
   .get("multitest@inboxnest.cc.cd"), "email handler accepts inboxnest mail");
 await worker.email(
-  { to: "someone@postinbox.cc.cd", from: "no-reply@example.com",
+  { to: postRandom.address, from: "no-reply@example.com",
     raw: new Response(rawMultipart).body },
   mockEnv, ctx,
 );
 await waited;
 assert.ok(db.prepare("SELECT id FROM mails WHERE address = ?")
-  .get("someone@postinbox.cc.cd"), "email handler accepts postinbox mail");
+  .get(postRandom.address), "email handler accepts postinbox mail");
 await worker.email(
   { to: "someone@gmail.com", from: "no-reply@example.com",
     raw: new Response(rawMultipart).body },
@@ -388,5 +392,16 @@ assert.equal(oauthRedirect.status, 302, "sign-in from other domain redirects");
 assert.equal(oauthRedirect.headers.get("location"),
   "https://postnest.cc.cd/auth/google", "sign-in goes to primary domain");
 console.log("ok 11 multi-domain claim/restore/inbox/email + oauth primary redirect");
+
+// UI inline script must parse (a broken escape once killed the whole page).
+{
+  const res = await worker.fetch(new Request("https://postnest.cc.cd/"), mockEnv, {});
+  const html = await res.text();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length >= 1, "UI script present");
+  for (const code of scripts) new Function(code); // throws on syntax error
+  assert.ok(html.includes("Sign in with Google"), "Google button in initial HTML");
+  console.log("ok 12 UI script parses + instant Google button");
+}
 
 console.log("\nAll PostNest tests passed.");
