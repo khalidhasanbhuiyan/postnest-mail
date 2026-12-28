@@ -1,6 +1,6 @@
-# PostNest Mail
+# PostNest Mail — Free Temporary Email & Temp Mail
 
-Free temporary email with a secret code for every inbox — no sign-up needed to
+Free temporary email (temp mail / disposable inbox) with a secret code for every inbox — no sign-up needed to
 start, and a Google account if you want your addresses to stay yours for life.
 
 **Live:** https://postnest.cc.cd

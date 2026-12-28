@@ -776,8 +776,19 @@ const UI_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PostNest Mail — free temporary email</title>
-<meta name="description" content="Free temporary email on postnest.cc.cd, inboxnest.cc.cd and postinbox.cc.cd. Receive mail instantly, no sign-up.">
+<title>PostNest Mail — Free Temporary Email & Temp Mail Inbox</title>
+<meta name="description" content="PostNest Mail is a free temporary email service: instant disposable temp mail inbox with secret-code restore and Google login. Receive mail on postnest.cc.cd, inboxnest.cc.cd and postinbox.cc.cd — no sign-up needed to start.">
+<meta name="keywords" content="temporary email, temp mail, disposable email, free temp inbox, throwaway email, PostNest Mail">
+<link rel="canonical" href="https://postnest.cc.cd/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="PostNest Mail">
+<meta property="og:title" content="PostNest Mail — Free Temporary Email & Temp Mail Inbox">
+<meta property="og:description" content="Free temporary email with secret-code restore and Google login. Instant disposable inbox, no sign-up needed to start.">
+<meta property="og:url" content="https://postnest.cc.cd/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="PostNest Mail — Free Temporary Email & Temp Mail Inbox">
+<meta name="twitter:description" content="Free temporary email with secret-code restore and Google login. Instant disposable inbox.">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"PostNest Mail","url":"https://postnest.cc.cd/","applicationCategory":"UtilitiesApplication","operatingSystem":"Web","description":"Free temporary email service with secret-code restore and Google login.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","name":"Md. Khalid Hasan Bhuiyan Shezan","url":"https://github.com/khalidhasanbhuiyan"}}</script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
