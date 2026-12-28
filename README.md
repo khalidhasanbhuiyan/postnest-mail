@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.png" width="120" alt="postnest-mail logo"></p>
+
 # PostNest Mail — Free Temporary Email & Temp Mail
 
 Free temporary email (temp mail / disposable inbox) with a secret code for every inbox — no sign-up needed to
